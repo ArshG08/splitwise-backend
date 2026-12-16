@@ -19,4 +19,16 @@ public class GlobalExceptionHandler {
         );
         return new ResponseEntity<>(response,HttpStatus.CONFLICT);
     }
+    @ExceptionHandler(InvalidSettlementException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidSettlement(
+            InvalidSettlementException ex) {
+
+        ErrorResponse response = new ErrorResponse(
+                LocalDateTime.now(),
+                HttpStatus.BAD_REQUEST.value(),
+                ex.getMessage()
+        );
+
+        return new ResponseEntity<>(response, HttpStatus.BAD_REQUEST);
+    }
 }

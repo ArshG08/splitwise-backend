@@ -1,5 +1,6 @@
 package com.arsh.splitwise.expense.dto;
 
+import com.arsh.splitwise.expense.enums.ExpenseCategory;
 import com.arsh.splitwise.expense.enums.ExpenseSplitType;
 import lombok.Builder;
 import lombok.Getter;
@@ -15,6 +16,7 @@ public class ExpenseResponse {
     private Long id;
     private Long groupId;
     private String description;
+    private ExpenseCategory category;
     private BigDecimal totalAmount;
 
     private Long payerId;

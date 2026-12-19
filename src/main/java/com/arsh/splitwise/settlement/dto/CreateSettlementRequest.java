@@ -17,11 +17,7 @@ public class CreateSettlementRequest {
 
     @NotNull(message = "Amount is required")
     @Positive(message = "Amount must be positive")
-    @Digits(
-            integer = 10,
-            fraction = 2,
-            message = "Amount can have at most 2 decimal places"
-    )
+    @Digits(integer = 10, fraction = 2, message = "Amount allows at most 10 integer digits and 2 decimal places")
     private BigDecimal amount;
 
     // Optional note about what the settlement is for.

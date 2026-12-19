@@ -10,6 +10,7 @@ import com.arsh.splitwise.expense.dto.ExpenseParticipantResponse;
 import com.arsh.splitwise.expense.dto.ExpenseResponse;
 import com.arsh.splitwise.expense.entity.Expense;
 import com.arsh.splitwise.expense.entity.ExpenseParticipant;
+import com.arsh.splitwise.expense.enums.ExpenseCategory;
 import com.arsh.splitwise.expense.enums.ExpenseSplitType;
 import com.arsh.splitwise.expense.repository.ExpenseParticipantRepository;
 import com.arsh.splitwise.expense.repository.ExpenseRepository;
@@ -21,6 +22,7 @@ import com.arsh.splitwise.groups.repository.GroupRepository;
 import com.arsh.splitwise.user.entity.User;
 import com.arsh.splitwise.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
@@ -50,13 +52,50 @@ public class ExpenseService {
     public ExpenseResponse createExpense(Long groupId, CreateExpenseRequest request) {
 
         User currentUser = getCurrentUser();
+        Group group = lockGroupForWrite(groupId, currentUser);
+        Expense expense = Expense.builder()
+                .group(group)
+                .createdBy(currentUser)
+                .category(ExpenseCategory.OTHER)
+                .build();
 
+        return saveExpense(expense, request);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ExpenseResponse updateExpense(Long groupId, Long expenseId, CreateExpenseRequest request) {
+        return saveExpense(lockExpenseForCreator(groupId, expenseId), request);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void deleteExpense(Long groupId, Long expenseId) {
+        Expense expense = lockExpenseForCreator(groupId, expenseId);
+        expense.setDeleted(true);
+    }
+
+    private Expense lockExpenseForCreator(Long groupId, Long expenseId) {
+        User currentUser = getCurrentUser();
+        Group group = lockGroupForWrite(groupId, currentUser);
+        Expense expense = findGroupExpense(group.getId(), expenseId);
+
+        if (!expense.getCreatedBy().getId().equals(currentUser.getId())) {
+            throw new AccessDeniedException("Only the expense creator can modify this expense");
+        }
+
+        return expense;
+    }
+
+    private Group lockGroupForWrite(Long groupId, User currentUser) {
         Group group = groupRepository.findByIdForUpdate(groupId)
                 .orElseThrow(() -> new ResourceNotFoundException("Group not found"));
 
         requireActiveMembership(group, currentUser,
                 "User is not an active member of this group");
+        return group;
+    }
 
+    private ExpenseResponse saveExpense(Expense expense, CreateExpenseRequest request) {
+        Group group = expense.getGroup();
         User payer = userRepository.findById(request.getPayerId())
                 .orElseThrow(() -> new ResourceNotFoundException("Payer not found"));
 
@@ -71,14 +110,17 @@ public class ExpenseService {
 
         List<BigDecimal> splitAmounts = computeSplitAmounts(request, participantRequests);
 
-        Expense expense = Expense.builder()
-                .group(group)
-                .description(request.getDescription())
-                .totalAmount(request.getTotalAmount())
-                .payer(payer)
-                .createdBy(currentUser)
-                .splitType(request.getSplitType())
-                .build();
+        if (expense.getId() != null) {
+            expenseParticipantRepository.deleteByExpense(expense);
+        }
+
+        expense.setDescription(request.getDescription());
+        expense.setTotalAmount(request.getTotalAmount());
+        expense.setPayer(payer);
+        expense.setSplitType(request.getSplitType());
+        if (request.getCategory() != null) {
+            expense.setCategory(request.getCategory());
+        }
 
         Expense savedExpense = expenseRepository.save(expense);
 
@@ -110,7 +152,7 @@ public class ExpenseService {
         requireActiveMembership(group, currentUser,
                 "User is not an active member of this group");
 
-        List<Expense> expenses = expenseRepository.findByGroupOrderByCreatedAtDesc(group);
+        List<Expense> expenses = expenseRepository.findByGroupAndDeletedFalseOrderByCreatedAtDesc(group);
 
         List<ExpenseParticipant> allParticipants =
                 expenseParticipantRepository.findByExpenseIn(expenses);
@@ -137,17 +179,22 @@ public class ExpenseService {
         requireActiveMembership(group, currentUser,
                 "User is not an active member of this group");
 
-        Expense expense = expenseRepository.findById(expenseId)
+        Expense expense = findGroupExpense(groupId, expenseId);
+        List<ExpenseParticipant> participants =
+                expenseParticipantRepository.findByExpense(expense);
+
+        return buildExpenseResponse(expense, participants);
+    }
+
+    private Expense findGroupExpense(Long groupId, Long expenseId) {
+        Expense expense = expenseRepository.findByIdAndDeletedFalse(expenseId)
                 .orElseThrow(() -> new ResourceNotFoundException("Expense not found"));
 
         if (!expense.getGroup().getId().equals(groupId)) {
             throw new ResourceNotFoundException("Expense does not belong to this group");
         }
 
-        List<ExpenseParticipant> participants =
-                expenseParticipantRepository.findByExpense(expense);
-
-        return buildExpenseResponse(expense, participants);
+        return expense;
     }
 
     // ----- helpers -----
@@ -284,6 +331,7 @@ public class ExpenseService {
                 .id(expense.getId())
                 .groupId(expense.getGroup().getId())
                 .description(expense.getDescription())
+                .category(expense.getCategory())
                 .totalAmount(expense.getTotalAmount())
                 .payerId(expense.getPayer().getId())
                 .payerName(expense.getPayer().getName())

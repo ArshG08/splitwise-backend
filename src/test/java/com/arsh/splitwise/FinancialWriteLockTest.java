@@ -9,6 +9,7 @@ import com.arsh.splitwise.common.exception.ResourceNotFoundException;
 import com.arsh.splitwise.expense.dto.CreateExpenseRequest;
 import com.arsh.splitwise.expense.dto.ExpenseParticipantRequest;
 import com.arsh.splitwise.expense.entity.Expense;
+import com.arsh.splitwise.expense.enums.ExpenseCategory;
 import com.arsh.splitwise.expense.enums.ExpenseSplitType;
 import com.arsh.splitwise.expense.repository.ExpenseParticipantRepository;
 import com.arsh.splitwise.expense.repository.ExpenseRepository;
@@ -35,6 +36,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Isolation;
@@ -91,7 +93,9 @@ class FinancialWriteLockTest {
         assertEquals(LockModeType.PESSIMISTIC_WRITE, lookup.getAnnotation(Lock.class).value());
         var settlement = SettlementService.class.getMethod("createSettlement", Long.class, CreateSettlementRequest.class);
         var expense = ExpenseService.class.getMethod("createExpense", Long.class, CreateExpenseRequest.class);
-        for (var writer : List.of(settlement, expense)) {
+        var update = ExpenseService.class.getMethod("updateExpense", Long.class, Long.class, CreateExpenseRequest.class);
+        var delete = ExpenseService.class.getMethod("deleteExpense", Long.class, Long.class);
+        for (var writer : List.of(settlement, expense, update, delete)) {
             var transaction = writer.getAnnotation(Transactional.class);
             assertEquals(Isolation.READ_COMMITTED, transaction.isolation());
             assertFalse(transaction.readOnly());
@@ -139,6 +143,145 @@ class FinancialWriteLockTest {
     }
 
     @Test
+    void updateLocksGroupAndReplacesSharesAfterValidation() {
+        var existing = existingExpense();
+        var request = expense(ExpenseSplitType.EXACT);
+        request.setDescription("Updated lunch");
+        request.setCategory(ExpenseCategory.FOOD);
+
+        var response = expenseService.updateExpense(7L, 9L, request);
+
+        var order = inOrder(groups, members, expenses, shares);
+        order.verify(groups).findByIdForUpdate(7L);
+        order.verify(members).findByGroupAndUser(group, caller);
+        order.verify(expenses).findByIdAndDeletedFalse(9L);
+        order.verify(members).findByGroupAndUser(group, other);
+        order.verify(members).findByGroupAndUser(group, caller);
+        order.verify(members).findByGroupAndUser(group, other);
+        order.verify(shares).deleteByExpense(existing);
+        order.verify(expenses).save(existing);
+        order.verify(shares).saveAll(anyList());
+        assertEquals(9L, response.getId());
+        assertEquals(7L, response.getGroupId());
+        assertEquals(1L, response.getCreatedById());
+        assertEquals(existing.getCreatedAt(), response.getCreatedAt());
+        assertEquals(2L, response.getPayerId());
+        assertEquals("Updated lunch", response.getDescription());
+        assertEquals(ExpenseCategory.FOOD, response.getCategory());
+        assertEquals(ExpenseSplitType.EXACT, response.getSplitType());
+        assertEquals(new BigDecimal("10.01"), response.getTotalAmount());
+        assertEquals(2, response.getParticipants().size());
+        assertEquals(new BigDecimal("2.01"), response.getParticipants().getFirst().getAmountOwed());
+    }
+
+    @Test
+    void updatePreservesCategoryWhenOmitted() {
+        existingExpense();
+        var response = expenseService.updateExpense(7L, 9L, expense(ExpenseSplitType.EQUAL));
+        assertEquals(ExpenseCategory.OTHER, response.getCategory());
+    }
+
+    @Test
+    void activeNonCreatorCannotEdit() {
+        existingExpense().setCreatedBy(other);
+        assertThrows(AccessDeniedException.class,
+                () -> expenseService.updateExpense(7L, 9L, expense(ExpenseSplitType.EQUAL)));
+        verifyNoInteractions(users, shares);
+        verify(expenses, never()).save(any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = GroupMemberStatus.class, names = {"LEFT", "REMOVED"})
+    void formerCreatorCannotEdit(GroupMemberStatus status) {
+        membership(caller, status);
+        assertThrows(NotActiveGroupMemberException.class,
+                () -> expenseService.updateExpense(7L, 9L, expense(ExpenseSplitType.EQUAL)));
+        verifyNoInteractions(expenses, users, shares);
+    }
+
+    @Test
+    void updateRejectsExpenseFromAnotherGroup() {
+        existingExpense().setGroup(Group.builder().id(8L).build());
+        assertThrows(ResourceNotFoundException.class,
+                () -> expenseService.updateExpense(7L, 9L, expense(ExpenseSplitType.EQUAL)));
+        verifyNoInteractions(users, shares);
+        verify(expenses, never()).save(any());
+    }
+
+    @Test
+    void invalidUpdatesLeaveExpenseAndAllocationsUntouched() {
+        var existing = existingExpense();
+        var request = expense(ExpenseSplitType.EXACT);
+        request.setTotalAmount(BigDecimal.ONE);
+        assertThrows(InvalidExpenseException.class, () -> expenseService.updateExpense(7L, 9L, request));
+
+        var duplicate = expense(ExpenseSplitType.EQUAL);
+        duplicate.getParticipants().getLast().setUserId(1L);
+        assertThrows(InvalidExpenseException.class, () -> expenseService.updateExpense(7L, 9L, duplicate));
+
+        assertEquals(BigDecimal.TEN, existing.getTotalAmount());
+        assertSame(caller, existing.getPayer());
+        verifyNoInteractions(shares);
+        verify(expenses, never()).save(any());
+    }
+
+    @Test
+    void deleteLocksGroupAndOnlyMarksExpenseDeleted() {
+        var existing = existingExpense();
+        assertFalse(existing.isDeleted());
+        expenseService.deleteExpense(7L, 9L);
+
+        var order = inOrder(groups, members, expenses);
+        order.verify(groups).findByIdForUpdate(7L);
+        order.verify(members).findByGroupAndUser(group, caller);
+        order.verify(expenses).findByIdAndDeletedFalse(9L);
+        assertTrue(existing.isDeleted());
+        verifyNoMoreInteractions(expenses);
+        verifyNoInteractions(shares, settlements);
+    }
+
+    @Test
+    void missingOrDeletedExpenseCannotBeReadUpdatedOrDeleted() {
+        assertThrows(ResourceNotFoundException.class, () -> expenseService.getExpenseById(7L, 9L));
+        assertThrows(ResourceNotFoundException.class,
+                () -> expenseService.updateExpense(7L, 9L, expense(ExpenseSplitType.EQUAL)));
+        assertThrows(ResourceNotFoundException.class, () -> expenseService.deleteExpense(7L, 9L));
+        verifyNoInteractions(shares);
+    }
+
+    @Test
+    void nonCreatorCannotDelete() {
+        var existing = existingExpense();
+        existing.setCreatedBy(other);
+        assertThrows(AccessDeniedException.class, () -> expenseService.deleteExpense(7L, 9L));
+        assertFalse(existing.isDeleted());
+    }
+
+    @Test
+    void cannotDeleteAcrossGroups() {
+        var existing = existingExpense();
+        existing.setGroup(Group.builder().id(8L).build());
+        assertThrows(ResourceNotFoundException.class, () -> expenseService.deleteExpense(7L, 9L));
+        assertFalse(existing.isDeleted());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = GroupMemberStatus.class, names = {"LEFT", "REMOVED"})
+    void formerCreatorCannotDelete(GroupMemberStatus status) {
+        membership(caller, status);
+        assertThrows(NotActiveGroupMemberException.class, () -> expenseService.deleteExpense(7L, 9L));
+        verifyNoInteractions(expenses, shares);
+    }
+
+    private Expense existingExpense() {
+        var existing = Expense.builder().id(9L).group(group).createdBy(caller).payer(caller)
+                .totalAmount(BigDecimal.TEN).category(ExpenseCategory.OTHER).splitType(ExpenseSplitType.EQUAL).build();
+        existing.setCreatedAt(java.time.LocalDateTime.of(2026, 1, 1, 12, 0));
+        when(expenses.findByIdAndDeletedFalse(9L)).thenReturn(Optional.of(existing));
+        return existing;
+    }
+
+    @Test
     void expenseLocksBeforeMembershipAndDistributesRemainder() {
         var response = expenseService.createExpense(7L, expense(ExpenseSplitType.EQUAL));
 
@@ -157,6 +300,32 @@ class FinancialWriteLockTest {
         assertEquals(2L, response.getPayerId());
         assertEquals(new BigDecimal("5.01"), response.getParticipants().get(0).getAmountOwed());
         assertEquals(new BigDecimal("5.00"), response.getParticipants().get(1).getAmountOwed());
+    }
+
+    @Test
+    void equalSplitDistributesAllOneHundredAcrossThreeParticipants() {
+        var request = expense(ExpenseSplitType.EQUAL);
+        request.setTotalAmount(new BigDecimal("100"));
+        var third = new ExpenseParticipantRequest();
+        third.setUserId(3L);
+        when(users.findById(3L)).thenReturn(Optional.of(User.builder().id(3L).build()));
+        request.setParticipants(List.of(request.getParticipants().get(0), request.getParticipants().get(1), third));
+
+        var participants = expenseService.createExpense(7L, request).getParticipants();
+
+        assertEquals(3, participants.size());
+        assertEquals(new BigDecimal("33.34"), participants.get(0).getAmountOwed());
+        assertEquals(new BigDecimal("33.33"), participants.get(1).getAmountOwed());
+        assertEquals(new BigDecimal("33.33"), participants.get(2).getAmountOwed());
+    }
+
+    @Test
+    void exactSplitRequiresEveryShareBeforeSaving() {
+        var request = expense(ExpenseSplitType.EXACT);
+        request.getParticipants().getFirst().setAmountOwed(null);
+
+        assertThrows(InvalidExpenseException.class, () -> expenseService.createExpense(7L, request));
+        verifyNoInteractions(expenses, shares);
     }
 
     @Test

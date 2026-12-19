@@ -84,7 +84,7 @@ public class BalanceService {
 
         Map<Long, BigDecimal> balances = new HashMap<>();
 
-        List<Expense> expenses = expenseRepository.findByGroupOrderByCreatedAtDesc(group);
+        List<Expense> expenses = expenseRepository.findByGroupAndDeletedFalseOrderByCreatedAtDesc(group);
 
         for (Expense expense : expenses) {
             addToBalance(balances, expense.getPayer().getId(), expense.getTotalAmount());

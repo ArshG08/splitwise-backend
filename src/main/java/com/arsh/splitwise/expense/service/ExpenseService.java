@@ -91,6 +91,7 @@ public class ExpenseService {
 
         requireActiveMembership(group, currentUser,
                 "User is not an active member of this group");
+        group.requireWritable();
         return group;
     }
 

@@ -8,7 +8,8 @@ import jakarta.persistence.*;
 import lombok.*;
 
 @Entity
-@Table(name = "group_members")
+@Table(name = "group_members", uniqueConstraints = @UniqueConstraint(
+        name = "uk_group_members_group_user", columnNames = {"group_id", "user_id"}))
 @Getter
 @Setter
 @NoArgsConstructor

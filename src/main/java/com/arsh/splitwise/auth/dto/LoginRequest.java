@@ -8,10 +8,10 @@ import lombok.Setter;
 @Getter
 @Setter
 public class LoginRequest {
-    @Email(message = "invalid email format ")
-    @NotBlank(message = "email is required ")
+    @Email(message = "Invalid email format")
+    @NotBlank(message = "Email is required")
     private String email;
 
-    @NotBlank(message = "password is reqired")
+    @NotBlank(message = "Password is required")
     private String password;
 }

@@ -1,6 +1,5 @@
 package com.arsh.splitwise.expense.controller;
 
-import com.arsh.splitwise.common.exception.ResourceNotFoundException;
 import com.arsh.splitwise.expense.dto.CreateExpenseRequest;
 import com.arsh.splitwise.expense.dto.ExpenseResponse;
 import com.arsh.splitwise.expense.service.ExpenseService;
@@ -40,11 +39,6 @@ public class ExpenseController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deleteExpense(@PathVariable Long groupId, @PathVariable Long expenseId) {
         expenseService.deleteExpense(groupId, expenseId);
-    }
-
-    @ExceptionHandler(ResourceNotFoundException.class)
-    @ResponseStatus(HttpStatus.NOT_FOUND)
-    public void handleNotFound() {
     }
 
     @GetMapping

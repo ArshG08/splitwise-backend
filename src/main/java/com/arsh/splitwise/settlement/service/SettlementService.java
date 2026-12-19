@@ -47,6 +47,8 @@ public class SettlementService {
 
         requireMembership(group, currentUser, "User has no membership in this group");
 
+        group.requireWritable();
+
         if (request.getReceiverId().equals(currentUser.getId())) {
             throw new InvalidSettlementException("Payer and receiver cannot be the same user");
         }

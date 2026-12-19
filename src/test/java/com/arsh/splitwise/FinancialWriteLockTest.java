@@ -1,6 +1,7 @@
 package com.arsh.splitwise;
 
 import com.arsh.splitwise.auth.security.CustomUserDetails;
+import com.arsh.splitwise.common.exception.GroupStateException;
 import com.arsh.splitwise.balance.service.BalanceService;
 import com.arsh.splitwise.common.exception.InvalidExpenseException;
 import com.arsh.splitwise.common.exception.InvalidSettlementException;
@@ -398,7 +399,7 @@ class FinancialWriteLockTest {
         membership(caller, status);
         var service = new BalanceService(settlements, expenses, shares, groups, members);
         var suggestions = new DebtSimplificationService(service);
-        var groupService = new GroupService(groups, members, users);
+        var groupService = new GroupService(groups, members, users, balances);
         when(settlements.findByGroupOrderByCreatedAtDesc(group)).thenReturn(List.of(
                 Settlement.builder().payer(other).receiver(caller).amount(BigDecimal.TEN).build()));
 
@@ -519,5 +520,17 @@ class FinancialWriteLockTest {
         }
         request.setParticipants(List.of(first, second));
         return request;
+    }
+
+    @Test
+    void archivedGroupRejectsAllFinancialWrites() {
+        group.setArchived(true);
+        var request = expense(ExpenseSplitType.EQUAL);
+        assertThrows(GroupStateException.class, () -> expenseService.createExpense(7L, request));
+        assertThrows(GroupStateException.class, () -> expenseService.updateExpense(7L, 9L, request));
+        assertThrows(GroupStateException.class, () -> expenseService.deleteExpense(7L, 9L));
+        assertThrows(GroupStateException.class, () -> settlementService.createSettlement(7L, payment(2L)));
+        verify(groups, times(4)).findByIdForUpdate(7L);
+        verifyNoInteractions(expenses, shares, settlements, balances);
     }
 }

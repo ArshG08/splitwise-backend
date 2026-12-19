@@ -1,8 +1,13 @@
 package com.arsh.splitwise.groups.service;
-import com.arsh.splitwise.groups.dto.AddMemberRequest;
 
 import com.arsh.splitwise.auth.security.CustomUserDetails;
+import com.arsh.splitwise.balance.service.BalanceService;
+import com.arsh.splitwise.common.exception.GroupStateException;
+import com.arsh.splitwise.common.exception.DuplicateMembershipException;
 import com.arsh.splitwise.common.exception.NotActiveGroupMemberException;
+import com.arsh.splitwise.common.exception.ResourceNotFoundException;
+import com.arsh.splitwise.groups.dto.AddMemberRequest;
+import com.arsh.splitwise.groups.dto.UpdateGroupRequest;
 import com.arsh.splitwise.groups.dto.CreateGroupRequest;
 import com.arsh.splitwise.groups.dto.GroupMemberResponse;
 import com.arsh.splitwise.groups.dto.GroupResponse;
@@ -15,9 +20,11 @@ import com.arsh.splitwise.groups.repository.GroupRepository;
 import com.arsh.splitwise.user.entity.User;
 import com.arsh.splitwise.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -29,6 +36,7 @@ public class GroupService {
     private final GroupRepository groupRepository;
     private final GroupMemberRepository groupMemberRepository;
     private final UserRepository userRepository;
+    private final BalanceService balanceService;
 
     @Transactional
     public GroupResponse createGroup(CreateGroupRequest request) {
@@ -64,13 +72,19 @@ public class GroupService {
         // Step 5: Save membership
         groupMemberRepository.save(ownerMembership);
 
-        // Step 6: Return Response
+        return buildGroupResponse(savedGroup);
+    }
+
+    private GroupResponse buildGroupResponse(Group group) {
         return GroupResponse.builder()
-                .id(savedGroup.getId())
-                .name(savedGroup.getName())
-                .description(savedGroup.getDescription())
+                .id(group.getId())
+                .name(group.getName())
+                .description(group.getDescription())
+                .archived(group.isArchived())
                 .build();
     }
+
+    @Transactional(readOnly = true)
     public List<GroupResponse> getMyGroups() {
 
         Authentication authentication =
@@ -85,67 +99,84 @@ public class GroupService {
                 groupMemberRepository.findByUser(currentUser);
 
         return memberships.stream()
+                .filter(member -> member.getStatus() == GroupMemberStatus.ACTIVE)
                 .map(GroupMember::getGroup)
-                .map(group -> GroupResponse.builder()
-                        .id(group.getId())
-                        .name(group.getName())
-                        .description(group.getDescription())
-                        .build())
+                .map(this::buildGroupResponse)
                 .toList();
     }
-    @Transactional
-    public void addMember(Long groupId, AddMemberRequest request) {
 
-        // 1. Get logged-in user
-        Authentication authentication =
-                SecurityContextHolder.getContext().getAuthentication();
-
-        CustomUserDetails userDetails =
-                (CustomUserDetails) authentication.getPrincipal();
-
-        User currentUser = userDetails.getUser();
-
-        // 2. Find the group
-        Group group = groupRepository.findById(groupId)
-                .orElseThrow(() ->
-                        new RuntimeException("Group not found"));
-
-        // 3. Check whether current user is the owner
-        requireActiveMembership(group, currentUser);
-        if (!group.getOwner().getId().equals(currentUser.getId())) {
-            throw new RuntimeException(
-                    "Only the group owner can add members"
-            );
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public GroupResponse updateGroup(Long groupId, UpdateGroupRequest request) {
+        Group group = lockOwnedGroup(groupId);
+        group.requireWritable();
+        if (request.getName() != null) {
+            group.setName(request.getName().strip());
         }
+        if (request.getDescription() != null) {
+            group.setDescription(request.getDescription());
+        }
+        return buildGroupResponse(group);
+    }
 
-        // 4. Find the user being added
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public GroupResponse archiveGroup(Long groupId) {
+        Group group = lockOwnedGroup(groupId);
+        group.requireWritable();
+        boolean outstanding = balanceService.computeGroupBalances(group).values().stream()
+                .anyMatch(balance -> balance.signum() != 0);
+        if (outstanding) {
+            throw new GroupStateException("All balances must be settled before archiving");
+        }
+        group.setArchived(true);
+        return buildGroupResponse(group);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public GroupResponse restoreGroup(Long groupId) {
+        Group group = lockOwnedGroup(groupId);
+        if (!group.isArchived()) {
+            throw new GroupStateException("Group is not archived");
+        }
+        group.setArchived(false);
+        return buildGroupResponse(group);
+    }
+
+    private Group lockOwnedGroup(Long groupId) {
+        CustomUserDetails principal = (CustomUserDetails) SecurityContextHolder.getContext()
+                .getAuthentication().getPrincipal();
+        Group group = groupRepository.findByIdForUpdate(groupId)
+                .orElseThrow(() -> new ResourceNotFoundException("Group not found"));
+        requireActiveOwner(group, principal.getUser());
+        return group;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void addMember(Long groupId, AddMemberRequest request) {
+        Group group = lockOwnedGroup(groupId);
+        group.requireWritable();
+
         User userToAdd = userRepository.findByEmail(request.getEmail())
                 .orElseThrow(() ->
-                        new RuntimeException("User not found"));
+                        new ResourceNotFoundException("User not found"));
 
-        // 5. Check if already a member
-        if (groupMemberRepository.existsByGroupAndUser(group, userToAdd)) {
-            throw new RuntimeException(
-                    "User is already a member of this group"
-            );
+        GroupMember membership = groupMemberRepository.findByGroupAndUser(group, userToAdd)
+                .orElseGet(() -> GroupMember.builder().group(group).user(userToAdd).build());
+
+        if (membership.getStatus() == GroupMemberStatus.ACTIVE) {
+            throw new DuplicateMembershipException("User is already an active member of this group");
         }
 
-        // 6. Create membership
-        GroupMember membership = GroupMember.builder()
-                .group(group)
-                .user(userToAdd)
-                .role(GroupRole.MEMBER)
-                .status(GroupMemberStatus.ACTIVE)
-                .build();
-
-        // 7. Save membership
+        // Reuse historical memberships without restoring previous privileges.
+        membership.setRole(GroupRole.MEMBER);
+        membership.setStatus(GroupMemberStatus.ACTIVE);
         groupMemberRepository.save(membership);
     }
+
     @Transactional(readOnly = true)
     public List<GroupMemberResponse> getGroupMembers(Long groupId) {
 
         Group group = groupRepository.findById(groupId)
-                .orElseThrow(() -> new RuntimeException("Group not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("Group not found"));
 
         CustomUserDetails principal = (CustomUserDetails) SecurityContextHolder.getContext()
                 .getAuthentication().getPrincipal();
@@ -155,6 +186,7 @@ public class GroupService {
                 groupMemberRepository.findByGroup(group);
 
         return members.stream()
+                .filter(member -> member.getStatus() == GroupMemberStatus.ACTIVE)
                 .map(member -> GroupMemberResponse.builder()
                         .userId(member.getUser().getId())
                         .name(member.getUser().getName())
@@ -164,60 +196,33 @@ public class GroupService {
                         .build())
                 .toList();
     }
-    @Transactional
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void removeMember(Long groupId, Long userId) {
 
-        // 1. Get logged-in user
-        Authentication authentication =
-                SecurityContextHolder.getContext().getAuthentication();
+        Group group = lockOwnedGroup(groupId);
+        group.requireWritable();
 
-        CustomUserDetails userDetails =
-                (CustomUserDetails) authentication.getPrincipal();
-
-        User currentUser = userDetails.getUser();
-
-        // 2. Find the group
-        Group group = groupRepository.findById(groupId)
-                .orElseThrow(() ->
-                        new RuntimeException("Group not found"));
-
-        // 3. Check if current user is the owner
-        requireActiveMembership(group, currentUser);
-        if (!group.getOwner().getId().equals(currentUser.getId())) {
-            throw new RuntimeException(
-                    "Only the group owner can remove members"
-            );
-        }
-
-        // 4. Find the member
         User userToRemove = userRepository.findById(userId)
                 .orElseThrow(() ->
-                        new RuntimeException("User not found"));
+                        new ResourceNotFoundException("User not found"));
 
-        // 5. Owner cannot remove themselves
+        // Owner cannot remove themselves
         if (userToRemove.getId().equals(group.getOwner().getId())) {
-            throw new RuntimeException(
+            throw new AccessDeniedException(
                     "Owner cannot be removed from the group"
             );
         }
 
-        // 6. Find membership
-        GroupMember membership =
-                groupMemberRepository.findByGroupAndUser(
-                        group,
-                        userToRemove
-                ).orElseThrow(() ->
-                        new RuntimeException(
-                                "User is not a member of this group"
-                        ));
+        // Only active members can be removed
+        GroupMember membership = requireActiveMembership(group, userToRemove);
 
-        // 7. Soft delete
         membership.setStatus(GroupMemberStatus.REMOVED);
 
-        // 8. Save
         groupMemberRepository.save(membership);
     }
-    @Transactional
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void leaveGroup(Long groupId) {
 
         // 1. Get logged-in user
@@ -229,26 +234,34 @@ public class GroupService {
 
         User currentUser = userDetails.getUser();
 
-        // 2. Find the group
-        Group group = groupRepository.findById(groupId)
+        // 2. Lock the group before reading memberships
+        Group group = groupRepository.findByIdForUpdate(groupId)
                 .orElseThrow(() ->
-                        new RuntimeException("Group not found"));
+                        new ResourceNotFoundException("Group not found"));
 
         // 3. Owner cannot leave
         if (group.getOwner().getId().equals(currentUser.getId())) {
-            throw new RuntimeException(
+            throw new AccessDeniedException(
                     "Owner cannot leave the group"
             );
         }
 
         // 4. Find current user's membership
         GroupMember membership = requireActiveMembership(group, currentUser);
+        group.requireWritable();
 
         // 5. Soft delete by marking as LEFT
         membership.setStatus(GroupMemberStatus.LEFT);
 
         // 6. Save
         groupMemberRepository.save(membership);
+    }
+
+    private void requireActiveOwner(Group group, User user) {
+        GroupMember membership = requireActiveMembership(group, user);
+        if (!group.getOwner().getId().equals(user.getId()) || membership.getRole() != GroupRole.OWNER) {
+            throw new AccessDeniedException("Only the group owner can manage this group");
+        }
     }
 
     private GroupMember requireActiveMembership(Group group, User user) {

@@ -4,6 +4,7 @@ import com.arsh.splitwise.groups.dto.AddMemberRequest;
 import com.arsh.splitwise.groups.dto.CreateGroupRequest;
 import com.arsh.splitwise.groups.dto.GroupMemberResponse;
 import com.arsh.splitwise.groups.dto.GroupResponse;
+import com.arsh.splitwise.groups.dto.UpdateGroupRequest;
 import com.arsh.splitwise.groups.service.GroupService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -19,7 +20,7 @@ public class GroupController {
     private final GroupService groupService;
     @PostMapping
     public GroupResponse createGroup(
-            @RequestBody CreateGroupRequest request){
+            @Valid @RequestBody CreateGroupRequest request){
 
         return groupService.createGroup(request);
     }
@@ -27,6 +28,23 @@ public class GroupController {
     public List<GroupResponse> getMyGroups() {
         return groupService.getMyGroups();
     }
+
+    @PatchMapping("/{groupId}")
+    public GroupResponse updateGroup(@PathVariable Long groupId,
+                                     @Valid @RequestBody UpdateGroupRequest request) {
+        return groupService.updateGroup(groupId, request);
+    }
+
+    @PatchMapping("/{groupId}/archive")
+    public GroupResponse archiveGroup(@PathVariable Long groupId) {
+        return groupService.archiveGroup(groupId);
+    }
+
+    @PatchMapping("/{groupId}/restore")
+    public GroupResponse restoreGroup(@PathVariable Long groupId) {
+        return groupService.restoreGroup(groupId);
+    }
+
     @PostMapping("/{groupId}/members")
     public void addMember(
             @PathVariable Long groupId,

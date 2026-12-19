@@ -1,6 +1,7 @@
 package com.arsh.splitwise.auth.security;
 
 import com.arsh.splitwise.user.entity.User;
+import com.arsh.splitwise.user.entity.UserStatus;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.GrantedAuthority;
@@ -46,6 +47,6 @@ public class CustomUserDetails implements UserDetails {
 
     @Override
     public boolean isEnabled() {
-        return true;
+        return user.getStatus() == UserStatus.ACTIVE;
     }
 }

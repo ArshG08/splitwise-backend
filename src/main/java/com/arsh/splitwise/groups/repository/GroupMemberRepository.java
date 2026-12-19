@@ -15,5 +15,4 @@ public interface GroupMemberRepository
 
     List<GroupMember> findByGroup(Group group);
     Optional<GroupMember> findByGroupAndUser(Group group, User user);
-    boolean existsByGroupAndUser(Group group, User user);
 }

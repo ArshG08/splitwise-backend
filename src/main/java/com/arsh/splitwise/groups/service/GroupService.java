@@ -2,6 +2,7 @@ package com.arsh.splitwise.groups.service;
 import com.arsh.splitwise.groups.dto.AddMemberRequest;
 
 import com.arsh.splitwise.auth.security.CustomUserDetails;
+import com.arsh.splitwise.common.exception.NotActiveGroupMemberException;
 import com.arsh.splitwise.groups.dto.CreateGroupRequest;
 import com.arsh.splitwise.groups.dto.GroupMemberResponse;
 import com.arsh.splitwise.groups.dto.GroupResponse;
@@ -110,6 +111,7 @@ public class GroupService {
                         new RuntimeException("Group not found"));
 
         // 3. Check whether current user is the owner
+        requireActiveMembership(group, currentUser);
         if (!group.getOwner().getId().equals(currentUser.getId())) {
             throw new RuntimeException(
                     "Only the group owner can add members"
@@ -145,6 +147,10 @@ public class GroupService {
         Group group = groupRepository.findById(groupId)
                 .orElseThrow(() -> new RuntimeException("Group not found"));
 
+        CustomUserDetails principal = (CustomUserDetails) SecurityContextHolder.getContext()
+                .getAuthentication().getPrincipal();
+        requireActiveMembership(group, principal.getUser());
+
         List<GroupMember> members =
                 groupMemberRepository.findByGroup(group);
 
@@ -176,6 +182,7 @@ public class GroupService {
                         new RuntimeException("Group not found"));
 
         // 3. Check if current user is the owner
+        requireActiveMembership(group, currentUser);
         if (!group.getOwner().getId().equals(currentUser.getId())) {
             throw new RuntimeException(
                     "Only the group owner can remove members"
@@ -235,19 +242,18 @@ public class GroupService {
         }
 
         // 4. Find current user's membership
-        GroupMember membership =
-                groupMemberRepository.findByGroupAndUser(
-                        group,
-                        currentUser
-                ).orElseThrow(() ->
-                        new RuntimeException(
-                                "You are not a member of this group"
-                        ));
+        GroupMember membership = requireActiveMembership(group, currentUser);
 
         // 5. Soft delete by marking as LEFT
         membership.setStatus(GroupMemberStatus.LEFT);
 
         // 6. Save
         groupMemberRepository.save(membership);
+    }
+
+    private GroupMember requireActiveMembership(Group group, User user) {
+        return groupMemberRepository.findByGroupAndUser(group, user)
+                .filter(member -> member.getStatus() == GroupMemberStatus.ACTIVE)
+                .orElseThrow(() -> new NotActiveGroupMemberException("User is not an active member of this group"));
     }
 }

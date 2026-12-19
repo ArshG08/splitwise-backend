@@ -1,6 +1,7 @@
 package com.arsh.splitwise.settlement.service;
 
 import com.arsh.splitwise.auth.security.CustomUserDetails;
+import com.arsh.splitwise.balance.service.BalanceService;
 import com.arsh.splitwise.common.exception.InvalidSettlementException;
 import com.arsh.splitwise.common.exception.NotActiveGroupMemberException;
 import com.arsh.splitwise.common.exception.ResourceNotFoundException;
@@ -19,9 +20,12 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -31,17 +35,17 @@ public class SettlementService {
     private final GroupRepository groupRepository;
     private final GroupMemberRepository groupMemberRepository;
     private final UserRepository userRepository;
+    private final BalanceService balanceService;
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SettlementResponse createSettlement(Long groupId, CreateSettlementRequest request) {
 
         User currentUser = getCurrentUser();
 
-        Group group = groupRepository.findById(groupId)
+        Group group = groupRepository.findByIdForUpdate(groupId)
                 .orElseThrow(() -> new ResourceNotFoundException("Group not found"));
 
-        requireActiveMembership(group, currentUser,
-                "User is not an active member of this group");
+        requireMembership(group, currentUser, "User has no membership in this group");
 
         if (request.getReceiverId().equals(currentUser.getId())) {
             throw new InvalidSettlementException("Payer and receiver cannot be the same user");
@@ -50,8 +54,12 @@ public class SettlementService {
         User receiver = userRepository.findById(request.getReceiverId())
                 .orElseThrow(() -> new ResourceNotFoundException("Receiver not found"));
 
-        requireActiveMembership(group, receiver,
-                "Receiver is not an active member of this group");
+        requireMembership(group, receiver, "Receiver has no membership in this group");
+
+        Map<Long, BigDecimal> balances = balanceService.computeGroupBalances(group);
+        BigDecimal payerBalance = balances.getOrDefault(currentUser.getId(), BigDecimal.ZERO);
+        BigDecimal receiverBalance = balances.getOrDefault(receiver.getId(), BigDecimal.ZERO);
+        validateSettlementAmount(payerBalance, receiverBalance, request.getAmount());
 
         Settlement settlement = Settlement.builder()
                 .group(group)
@@ -95,16 +103,32 @@ public class SettlementService {
         return userDetails.getUser();
     }
 
-    private GroupMember requireActiveMembership(Group group, User user, String errorMessage) {
-
-        GroupMember membership = groupMemberRepository.findByGroupAndUser(group, user)
+    private GroupMember requireMembership(Group group, User user, String errorMessage) {
+        return groupMemberRepository.findByGroupAndUser(group, user)
                 .orElseThrow(() -> new NotActiveGroupMemberException(errorMessage));
+    }
 
+    private void requireActiveMembership(Group group, User user, String errorMessage) {
+        GroupMember membership = requireMembership(group, user, errorMessage);
         if (membership.getStatus() != GroupMemberStatus.ACTIVE) {
             throw new NotActiveGroupMemberException(errorMessage);
         }
+    }
 
-        return membership;
+    private void validateSettlementAmount(BigDecimal payerBalance, BigDecimal receiverBalance,
+                                          BigDecimal amount) {
+        if (payerBalance.signum() >= 0) {
+            throw new InvalidSettlementException("Payer has no outstanding debt in this group");
+        }
+
+        if (receiverBalance.signum() <= 0) {
+            throw new InvalidSettlementException("Receiver has no outstanding credit in this group");
+        }
+
+        BigDecimal maximum = payerBalance.negate().min(receiverBalance);
+        if (amount.compareTo(maximum) > 0) {
+            throw new InvalidSettlementException("Settlement amount cannot exceed " + maximum.toPlainString());
+        }
     }
 
     private SettlementResponse buildSettlementResponse(Settlement settlement) {

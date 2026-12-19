@@ -47,8 +47,7 @@ public class BalanceService {
         Group group = groupRepository.findById(groupId)
                 .orElseThrow(() -> new ResourceNotFoundException("Group not found"));
 
-        requireActiveMembership(group, currentUser,
-                "User is not an active member of this group");
+        requireMembership(group, currentUser, "User has no membership in this group");
 
         Map<Long, BigDecimal> balances = computeGroupBalances(group);
 
@@ -123,16 +122,16 @@ public class BalanceService {
         return userDetails.getUser();
     }
 
-    private GroupMember requireActiveMembership(Group group, User user, String errorMessage) {
-
-        GroupMember membership = groupMemberRepository.findByGroupAndUser(group, user)
+    private GroupMember requireMembership(Group group, User user, String errorMessage) {
+        return groupMemberRepository.findByGroupAndUser(group, user)
                 .orElseThrow(() -> new NotActiveGroupMemberException(errorMessage));
+    }
 
+    private void requireActiveMembership(Group group, User user, String errorMessage) {
+        GroupMember membership = requireMembership(group, user, errorMessage);
         if (membership.getStatus() != GroupMemberStatus.ACTIVE) {
             throw new NotActiveGroupMemberException(errorMessage);
         }
-
-        return membership;
     }
 
     private BalanceResponse buildBalanceResponse(User user, Map<Long, BigDecimal> balances) {
